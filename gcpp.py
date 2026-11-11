@@ -88,7 +88,7 @@ class Emitter_C:
 #endif // EEL_GEN_MSP_CPP_ENUMS_INCLUDED_"""
         print(sfx)
 
-    def begin_register(self, reg_name:str, group_name:str = None):
+    def begin_register(self, reg_name:str|None, group_name:str|None = None):
         # self.reg_groups.append(group_name)
         if reg_name != None or group_name != None:
             grp_str = (group_name + ('::' if reg_name != None else '')) if group_name else ''
@@ -137,11 +137,11 @@ class Emitter_C:
 
 
 @dataclass(kw_only=True)
-class Accumulator:
+class EnumBuilder:
     re_mask = re.compile('.+_MASK$')
     re_offset = re.compile('.+_OFS$')
 
-    _emitter : Emitter_C = None
+    _emitter : Emitter_C|None = None
     _modules : dict = field(default_factory=dict)
     _rename : dict = field(default_factory=dict)
 
@@ -203,7 +203,7 @@ class Accumulator:
 
         # merge incoming 'a' values (for now take only one value that is not zero) storing
         # it with the name of its field-name
-        def merge(self, field_name, a:'Accumulator.BitmaskAnalyzer', merge_fields):
+        def merge(self, field_name, a:'EnumBuilder.BitmaskAnalyzer', merge_fields):
             self._offset = a._offset if self._offset == None else min(self._offset, a._offset)
             self._mask = a._mask if self._mask == None else self._mask | a._mask
             self._min = a._min if self._min == None else min(self._min, a._min)
@@ -216,6 +216,7 @@ class Accumulator:
 
 
         def bit_count(self):
+            if self._mask is None or self._offset is None: return 0
             m = self._mask >> self._offset
             return m.bit_length()
 
@@ -254,11 +255,11 @@ class Accumulator:
 
     def add_module(self, module:str, regs_array:list):
         mod_re=rf'^{module}_\S+$'
-        md = Accumulator.ModuleDesc(module=module, module_re=re.compile(mod_re), regs=[])
+        md = EnumBuilder.ModuleDesc(module=module, module_re=re.compile(mod_re), regs=[])
         self._modules[module] = md
         for p in regs_array:
             reg = p[0]
-            opts:dict = p[1] if len(p) > 1 else None
+            opts:dict | None = p[1] if len(p) > 1 else None
             grp = opts.get('group', None) if opts else None
             grp_re = (opts.get('group', '') + '_') if grp != None and grp[0] != '!' else ''
             rstr = f'(?P<mod>{module})_{grp_re}(?P<reg>{reg})_(?P<field>.+).*$'
@@ -270,7 +271,7 @@ class Accumulator:
     def subdiv_define(self, db:dict, d:str, macro_tuple:typing.Tuple[str, str]):
         for mod,desc in self._modules.items():
 
-            desc:Accumulator.ModuleDesc=desc
+            desc:EnumBuilder.ModuleDesc=desc
             if not desc.module_re.match(d):
                 continue
 
@@ -284,8 +285,8 @@ class Accumulator:
                 pat : re.Pattern = reg[0]
                 opts:dict = reg[1]
 
-                if not (m := pat.match(d)): continue
-                m:re.Match = m
+                if not (mat := pat.match(d)): continue
+                m:re.Match = mat
                 mod, reg, field = m.group('mod'), m.group('reg'), m.group('field')
 
                 group = opts.get('group', None) if opts != None else None
@@ -293,7 +294,7 @@ class Accumulator:
 
                 entry = db.get(k)
                 if entry is None:
-                    entry = Accumulator.RegisterEntry(
+                    entry = EnumBuilder.RegisterEntry(
                         module=mod,
                         register=reg,
                         group=group,
@@ -307,27 +308,27 @@ class Accumulator:
     def process(self, defines:dict):
 
         # unique-key :: RegisterEntry
-        db : typing.Dict[str, Accumulator.RegisterEntry] = {}
+        db : typing.Dict[str, EnumBuilder.RegisterEntry] = {}
 
         # exam and group defines on component and register
         # dv is a tuple of (macro value, attached comment)
         for d,dv in defines.items():
             if d.startswith('_'): continue
 
-            print(f"define: {d} = {dv}", file=sys.stderr)
-            if d == 'VREF_CTL0_ENABLE0_OFS':
-                print('break!', file=sys.stderr)
+            # print(f"define: {d} = {dv}", file=sys.stderr)
+            # if d == 'VREF_CTL0_ENABLE0_OFS':
+            #     print('break!', file=sys.stderr)
             self.subdiv_define(db, d, dv)
 
         # process each register that contains one or more fields
         for k,reg_info in db.items():
             values = reg_info.values # values of a register -> trimmed-define, define, value, comment
-            merge_dict:dict = reg_info.merge # synthetic-enum-name : [ field-name, field-name, ... ]
+            merge_dict:dict|None = reg_info.merge # synthetic-enum-name : [ field-name, field-name, ... ]
 
             # field analyzers gathered per this register
             merged_analyzers = {} # merged-name :: analyzer
             analyzers = {} # field-name :: analyzer
-            reg_name = reg_info.register
+            reg_name:str|None = reg_info.register
 
             # print(f"{k} :: {reg_info}")
 
@@ -339,7 +340,7 @@ class Accumulator:
 
                 field_name = field[0].removesuffix('_OFS')
                 field_related = [x for x in values if x[0].startswith(field_name+'_')]
-                bmask_analyzer = Accumulator.BitmaskAnalyzer()
+                bmask_analyzer = EnumBuilder.BitmaskAnalyzer()
 
                 # iterate over 'field' values and stuff them into 'result' and set some variables
                 for field_id in field_related:
@@ -357,7 +358,7 @@ class Accumulator:
                             if v == '*': merged_name = k
 
                     if merged_name != None:
-                        manalyzer = merged_analyzers.setdefault(merged_name, Accumulator.BitmaskAnalyzer())
+                        manalyzer = merged_analyzers.setdefault(merged_name, EnumBuilder.BitmaskAnalyzer())
                         manalyzer.merge(field_name, bmask_analyzer, merge_dict[merged_name])
                         continue
 
@@ -757,21 +758,20 @@ if __name__ == "__main__":
 
     emit = Emitter_C()
     emit.do_prefix()
-    acc = Accumulator(emit)
-    acc.add_module('GPTIMER', gptimer_pat)
-    acc.add_module('GPIO', gpio_pat)
-    acc.add_module('IOMUX', iomux_pat)
-    acc.add_module('DMA', dma_pat)
-    acc.add_module('DEBUGSS', debugss_pat)
-    acc.add_module('CPUSS', cpuss_pat)
-    acc.add_module('COMP', comp_pat)
-    acc.add_module('ADC12', adc12_pat)
-    acc.add_module('VREF', vref_pat)
-    acc.add_module('OA', oa_pat)
-    acc.add_module('SYSCTL', sysctl_pat)
-    acc.add_module('UART', uart_pat)
+    build:EnumBuilder = EnumBuilder(emit)
+    build.add_module('GPTIMER', gptimer_pat)
+    build.add_module('GPIO', gpio_pat)
+    build.add_module('IOMUX', iomux_pat)
+    build.add_module('DMA', dma_pat)
+    build.add_module('DEBUGSS', debugss_pat)
+    build.add_module('CPUSS', cpuss_pat)
+    build.add_module('COMP', comp_pat)
+    build.add_module('ADC12', adc12_pat)
+    build.add_module('VREF', vref_pat)
+    build.add_module('OA', oa_pat)
+    build.add_module('SYSCTL', sysctl_pat)
+    build.add_module('UART', uart_pat)
 
-    acc.process(defines)
+    build.process(defines)
 
     emit.do_suffix()
-
