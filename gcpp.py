@@ -41,31 +41,33 @@ class EvalResult(clang.cindex.ClangObject):
 # } CXEvalResultKind;
 
 
-r_number:re.Pattern = re.compile(r'\(\s+(\d+)\s+\)$')
-r_type_number:re.Pattern = re.compile(r'\(\s+\(\s+([A-Za-z]\w+)\s+\)\s+((?:0x[\dA-Fa-f]+|\d+)[uU]?)\s+\)$')
+# C integer literal: hex / octal / decimal digits, optional u/l suffixes (not captured)
+_c_int = r'(0[xX][\dA-Fa-f]+|\d+)(?:[uU](?:ll|LL|[lL])?|(?:ll|LL|[lL])[uU]?)?'
+r_number:re.Pattern = re.compile(rf'\(\s*{_c_int}\s*\)$|{_c_int}$')
+r_type_number:re.Pattern = re.compile(rf'\(\s*\(\s*([A-Za-z]\w*)\s*\)\s*{_c_int}\s*\)$')
+
+def _c_int_value(digits:str) -> int:
+    if digits[:2] in ('0x', '0X'):
+        return int(digits, 16)
+    if len(digits) > 1 and digits[0] == '0':
+        return int(digits, 8)
+    return int(digits, 10)
+
 def parse_number(val:str):
-    value = None
+    # value
     # ( value )
     # ( (type) value )
+    val = val.strip()
     if (m := r_type_number.match(val)):
-        type, digit = m[1], m[2]
+        type, digits = m[1], m[2]
         if type not in ('uint32_t',):
             raise ValueError(f'unable to parse type in "{val}"')
-        if digit.endswith(('u', 'U')):
-            value = int(digit[:-1], base=0)
-        else:
-            value = int(digit, base=0)
     elif (m := r_number.match(val)):
-        digit = m[1]
-        if digit.endswith(('u', 'U')):
-            value = int(digit[:-1], base=0)
-        else:
-            value = int(digit, base=0)
-
-    if value==None:
+        digits = m[1] if m[1] is not None else m[2]
+    else:
         raise ValueError(f'unable to parse digit in "{val}"')
 
-    return value
+    return _c_int_value(digits)
 
 @dataclass
 class Emitter_C:
@@ -166,6 +168,7 @@ class EnumBuilder:
         _mask           = None
         _min            = None
         _max            = None
+        _all_single_bit = None # merged analyzers only: True if every merged field is a 1-bit flag
         _values: list   = field(default_factory=lambda: []) # (short-enum-name, full-define, comment, num_value)
         # _numbers: list  = field(default_factory=lambda: [])
 
@@ -204,15 +207,26 @@ class EnumBuilder:
         # merge incoming 'a' values (for now take only one value that is not zero) storing
         # it with the name of its field-name
         def merge(self, field_name, a:'EnumBuilder.BitmaskAnalyzer', merge_fields):
-            self._offset = a._offset if self._offset == None else min(self._offset, a._offset)
-            self._mask = a._mask if self._mask == None else self._mask | a._mask
-            self._min = a._min if self._min == None else min(self._min, a._min)
-            self._max = a._max if self._max == None else max(self._max, a._max)
-            # for now we take field values that are not zero
+            def combine(mine, theirs, fn):
+                if mine is None: return theirs
+                if theirs is None: return mine
+                return fn(mine, theirs)
+
+            self._offset = combine(self._offset, a._offset, min)
+            self._mask = combine(self._mask, a._mask, lambda x, y: x | y)
+            self._min = combine(self._min, a._min, min)
+            self._max = combine(self._max, a._max, max)
+
+            single_bit = a.bit_count() == 1
+            self._all_single_bit = single_bit if self._all_single_bit is None else (self._all_single_bit and single_bit)
+
+            # for 1-bit flags drop the zero ('cleared') value, it means nothing in a combined bitmask;
+            # multi-bit fields (e.g. an interrupt index or clock selector) keep all their values
             for value_id, full_define, comment, value in a._values:
-                if (isinstance(full_define, numbers.Number) and full_define > 0) or isinstance(full_define, str):
-                    enum_id = f'{field_name.lower()}_{value_id}'
-                    self._values.append((enum_id, full_define, comment, value))
+                if single_bit and value == 0:
+                    continue
+                enum_id = f'{field_name.lower()}_{value_id}'
+                self._values.append((enum_id, full_define, comment, value))
 
 
         def bit_count(self):
@@ -233,6 +247,7 @@ class EnumBuilder:
 
             if self.is_num(): return False
             if mask_bits == 1: return False
+            if self._all_single_bit: return True # merged 1-bit flags
             if has_two_zeroes: return True
             
             return False
