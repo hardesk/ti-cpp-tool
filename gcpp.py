@@ -49,7 +49,7 @@ def parse_number(val:str):
     # ( (type) value )
     if (m := r_type_number.match(val)):
         type, digit = m[1], m[2]
-        if type not in ('uint32_t'):
+        if type not in ('uint32_t',):
             raise ValueError(f'unable to parse type in "{val}"')
         if digit.endswith(('u', 'U')):
             value = int(digit[:-1], base=0)
@@ -335,11 +335,16 @@ class EnumBuilder:
             self._emitter.current_module(reg_info.module)
 
             # iterate over fields, as each field has its own OFS define
-            fields = (x for x in values if x[0].endswith('OFS'))
-            for field in fields:
+            field_names = [x[0].removesuffix('_OFS') for x in values if x[0].endswith('_OFS')]
 
-                field_name = field[0].removesuffix('_OFS')
-                field_related = [x for x in values if x[0].startswith(field_name+'_')]
+            # a define belongs to the longest field name it starts with, so that e.g.
+            # TXD_OUT_EN_ENABLE goes to field TXD_OUT_EN and not to field TXD_OUT
+            def owner_of(define:str):
+                return max((f for f in field_names if define.startswith(f + '_')), key=len, default=None)
+
+            for field_name in field_names:
+
+                field_related = [x for x in values if owner_of(x[0]) == field_name]
                 bmask_analyzer = EnumBuilder.BitmaskAnalyzer()
 
                 # iterate over 'field' values and stuff them into 'result' and set some variables
